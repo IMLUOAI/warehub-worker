@@ -242,16 +242,16 @@ async function fireWebhookEvent(tenantId, eventType, payload, env) {
         body,
       });
       await env.DB.prepare(
-        `UPDATE webhook_endpoints SET last_triggered_at = unixepoch(), last_status = ? WHERE id = ?`
+        `UPDATE webhook_endpoints SET last_triggered_at = unixepoch(), last_status = ? WHERE id = ? AND tenant_id = ?`
       )
-        .bind(resp.status, ep.id)
+        .bind(resp.status, ep.id, tenantId)
         .run();
     } catch (e) {
       console.error(`[Warehub Webhook] Failed to deliver to ${ep.url}:`, e.message);
       await env.DB.prepare(
-        `UPDATE webhook_endpoints SET last_triggered_at = unixepoch(), last_status = 0 WHERE id = ?`
+        `UPDATE webhook_endpoints SET last_triggered_at = unixepoch(), last_status = 0 WHERE id = ? AND tenant_id = ?`
       )
-        .bind(ep.id)
+        .bind(ep.id, tenantId)
         .run()
         .catch(() => {});
     }
@@ -394,7 +394,7 @@ async function handleRequest(request, env, ctx) {
 
   // ── Public routes ──────────────────────────────────────────────
   if (method === "POST" && path === "/api/tenants/register") {
-    return handleRegister(request, env);
+    return handleRegister(request, env, ctx);
   }
   if (method === "POST" && path === "/api/billing/webhook") {
     return handleStripeWebhook(request, env);
@@ -956,14 +956,58 @@ async function handleRequest(request, env, ctx) {
 //  HANDLERS
 // ══════════════════════════════════════════════════════════════════
 
+async function clerkPrimaryEmail(clerkUserId, env) {
+  if (!env.CLERK_SECRET_KEY) return null;
+  try {
+    const resp = await fetch("https://api.clerk.com/v1/users/" + encodeURIComponent(clerkUserId), {
+      headers: { Authorization: "Bearer " + env.CLERK_SECRET_KEY },
+    });
+    if (!resp.ok) return null;
+    const user = await resp.json();
+    const list = user.email_addresses || [];
+    const primary = list.find((e) => e.id === user.primary_email_address_id) || list[0];
+    return primary && primary.email_address ? String(primary.email_address).toLowerCase() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 // ── Tenant registration (called after Clerk signup) ───────────────
 
-async function handleRegister(request, env) {
+async function notifyNewOwner(env, { name, email }) {
+  const key = env.RESEND_API_KEY;
+  const to = env.NOTIFY_EMAIL;
+  if (!key || !to) return;
+  const from = env.NOTIFY_FROM || "Warehub <onboarding@resend.dev>";
+  await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + key,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from,
+      to: [to],
+      subject: "New Warehub account: " + name,
+      text: name + " just started a Warehub trial.\nEmail: " + email + "\n",
+    }),
+  }).catch(() => {});
+}
+
+async function handleRegister(request, env, ctx) {
+  const authHeader = request.headers.get("Authorization") || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+  const payload = token ? await verifyClerkJWT(token) : null;
+  if (!payload || !payload.sub) return err("Sign in required", 401);
+
   const body = await request.json().catch(() => ({}));
-  const { name, email, clerkUserId } = body;
-  if (!name || !email || !clerkUserId) {
-    return err("name, email and clerkUserId are required");
+  const clerkUserId = payload.sub;
+  if (body.clerkUserId && body.clerkUserId !== clerkUserId) {
+    return err("Account does not match the signed-in user", 403);
   }
+  const email = await clerkPrimaryEmail(clerkUserId, env);
+  if (!email) return err("Could not verify the account email", 401);
+  const name = String(body.name || email).slice(0, 120);
 
   // Already-registered user (any role) — just return their tenant/role
   const existing = await env.DB.prepare(
@@ -1003,9 +1047,9 @@ async function handleRegister(request, env) {
       .bind(userId, invite.tenant_id, clerkUserId, email, name, invite.role || "packer")
       .run();
     await env.DB.prepare(
-      `UPDATE invites SET accepted_at = unixepoch() WHERE id = ?`
+      `UPDATE invites SET accepted_at = unixepoch() WHERE id = ? AND tenant_id = ?`
     )
-      .bind(invite.inviteId)
+      .bind(invite.inviteId, invite.tenant_id)
       .run();
 
     return json({
@@ -1072,6 +1116,10 @@ async function handleRegister(request, env) {
   )
     .bind(userId, tenantId, clerkUserId, email, name)
     .run();
+
+  const notice = notifyNewOwner(env, { name, email });
+  if (ctx && ctx.waitUntil) ctx.waitUntil(notice);
+  else await notice;
 
   return json({
     tenantId,
@@ -1270,9 +1318,9 @@ async function syncPackers(request, tenant, env) {
         if (!clockIn) continue;
         const sessionId = "SES-" + p.id + "-" + new Date(s.clockIn).getTime();
         const existSes = await env.DB.prepare(
-          `SELECT id FROM packer_sessions WHERE id = ?`
+          `SELECT id FROM packer_sessions WHERE id = ? AND tenant_id = ?`
         )
-          .bind(sessionId)
+          .bind(sessionId, tenant.id)
           .first();
         if (!existSes) {
           await env.DB.prepare(
@@ -1283,9 +1331,9 @@ async function syncPackers(request, tenant, env) {
             .run();
         } else if (clockOut) {
           await env.DB.prepare(
-            `UPDATE packer_sessions SET clock_out=? WHERE id=?`
+            `UPDATE packer_sessions SET clock_out=? WHERE id=? AND tenant_id=?`
           )
-            .bind(clockOut, sessionId)
+            .bind(clockOut, sessionId, tenant.id)
             .run();
         }
       }
