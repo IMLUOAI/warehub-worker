@@ -733,6 +733,12 @@ async function handleRequest(request, env, ctx) {
     if (method === "POST") return createPackProof(request, tenant, env);
   }
 
+  // ── Owner mail (platform operator only, signed-up accounts only) ─
+  if (path === "/api/owner-mail") {
+    if (method === "GET") return listOwnerMail(auth, env);
+    if (method === "POST") return sendOwnerMail(request, auth, env);
+  }
+
   // ── FBA ───────────────────────────────────────────────────────
   if (path === "/api/fba") {
     const denied = requireFeature(tenant, "fba");
@@ -2136,6 +2142,67 @@ async function deleteReturn(tenant, returnId, env) {
 }
 
 // ── FBA ───────────────────────────────────────────────────────────
+
+async function platformOwner(auth, env) {
+  const allow = String(env.NOTIFY_EMAIL || "").trim().toLowerCase();
+  if (!allow) return false;
+  if (String(auth.userEmail || "").trim().toLowerCase() === allow) return true;
+  const live = await clerkPrimaryEmail(auth.clerkUserId, env);
+  return live === allow;
+}
+
+async function listOwnerMail(auth, env) {
+  if (!(await platformOwner(auth, env))) return err("Not available", 403);
+  const { results } = await env.DB.prepare(
+    `SELECT u.email, u.name, t.name AS company, t.plan
+     FROM users u JOIN tenants t ON t.id = u.tenant_id
+     WHERE u.role = 'owner' AND t.plan != 'suspended'
+     ORDER BY t.created_at DESC`
+  ).all();
+  return json({ from: env.MAIL_FROM || "Warehub <hello@wareplatform.com>", accounts: results });
+}
+
+async function sendOwnerMail(request, auth, env) {
+  if (!(await platformOwner(auth, env))) return err("Not available", 403);
+  const key = env.RESEND_API_KEY;
+  if (!key) return err("Resend is not configured");
+  const b = await request.json().catch(() => ({}));
+  const subject = String(b.subject || "").trim().slice(0, 140);
+  const text = String(b.text || "").trim().slice(0, 8000);
+  const wanted = (Array.isArray(b.emails) ? b.emails : [])
+    .map((e) => String(e || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (!subject || !text) return err("Subject and message are required");
+  if (!wanted.length) return err("Pick at least one account");
+  if (wanted.length > 30) return err("Send 30 at a time");
+  const { results } = await env.DB.prepare(
+    `SELECT lower(email) AS email, name FROM users WHERE role = 'owner'`
+  ).all();
+  const known = new Map(results.map((r) => [r.email, r.name]));
+  const sendTo = wanted.filter((e) => known.has(e));
+  if (!sendTo.length) return err("Those addresses are not Warehub accounts");
+  const from = env.MAIL_FROM || "Warehub <hello@wareplatform.com>";
+  const reply = String(env.NOTIFY_EMAIL || "").trim();
+  let sent = 0;
+  let failed = "";
+  for (const email of sendTo) {
+    const resp = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from,
+        to: [email],
+        subject,
+        text: "Hi " + (known.get(email) || "there") + ",\n\n" + text + "\n\nWarehub\nhello@wareplatform.com\n",
+        reply_to: reply || undefined,
+      }),
+    });
+    if (resp.ok) sent++;
+    else if (!failed) failed = await resp.text();
+  }
+  if (!sent) return err(failed || "Resend rejected the send. Verify wareplatform.com in Resend and set MAIL_FROM to Warehub <hello@wareplatform.com>.");
+  return json({ ok: true, sent, failed: failed || null });
+}
 
 async function getFBA(tenant, env) {
   const { results: shipments } = await env.DB.prepare(
