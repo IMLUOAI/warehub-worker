@@ -779,26 +779,23 @@ async function handleRequest(request, env, ctx) {
   // ── Order lookup by tracking (queries DB directly, not client cache) ──
   if (path === "/api/orders/lookup" && method === "GET") {
     const url = new URL(request.url);
-    const tracking = (url.searchParams.get("tracking") || "").trim();
-    if (!tracking) return err("tracking is required");
+    const tracking = (url.searchParams.get("tracking") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (!tracking || tracking.length < 8) return err("tracking is required");
     let order = await env.DB.prepare(
-      `SELECT * FROM orders WHERE tenant_id = ? AND tracking = ? ORDER BY imported_at DESC LIMIT 1`
+      `SELECT * FROM orders WHERE tenant_id = ? AND REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') = ?
+       ORDER BY imported_at DESC LIMIT 1`
     )
       .bind(tenant.id, tracking)
       .first();
     if (!order) {
-      // Exact match failed — fall back to a general substring search. Some
-      // carriers store a modified version of the real tracking number
-      // internally (e.g. FedEx duplicates get a "_p78" suffix appended to
-      // stay unique — "963208...087_p78" — while the physical barcode is
-      // just the plain number). A substring match catches that and similar
-      // cases generically, without needing to hardcode each carrier's
-      // specific pattern. Tracking numbers are long/unique enough that
-      // false-positive matches are effectively a non-issue in practice.
       order = await env.DB.prepare(
-        `SELECT * FROM orders WHERE tenant_id = ? AND tracking LIKE ? ORDER BY imported_at DESC LIMIT 1`
+        `SELECT * FROM orders WHERE tenant_id = ? AND length(tracking) >= 8 AND (
+           REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') LIKE '%' || ? || '%'
+           OR ? LIKE '%' || REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') || '%'
+         )
+         ORDER BY imported_at DESC LIMIT 1`
       )
-        .bind(tenant.id, "%" + tracking + "%")
+        .bind(tenant.id, tracking, tracking)
         .first();
     }
     if (!order) return json({ order: null });
