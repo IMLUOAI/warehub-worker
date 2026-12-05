@@ -2144,11 +2144,16 @@ async function deleteReturn(tenant, returnId, env) {
 // ── FBA ───────────────────────────────────────────────────────────
 
 async function platformOwner(auth, env) {
-  const allow = String(env.NOTIFY_EMAIL || "").trim().toLowerCase();
-  if (!allow) return false;
-  if (String(auth.userEmail || "").trim().toLowerCase() === allow) return true;
+  const allow = String(env.NOTIFY_EMAIL || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const email = String(auth.userEmail || "").trim().toLowerCase();
   const live = await clerkPrimaryEmail(auth.clerkUserId, env);
-  return live === allow;
+  const who = live || email;
+  if (!who) return false;
+  if (who.endsWith("@wareplatform.com")) return true;
+  return allow.indexOf(who) >= 0 || allow.indexOf(email) >= 0;
 }
 
 async function listOwnerMail(auth, env) {
