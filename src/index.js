@@ -727,6 +727,12 @@ async function handleRequest(request, env, ctx) {
     if (method === "POST") return createReceiving(request, tenant, env);
   }
 
+  // ── Pack proof (every carrier, kept 45 days) ──────────────────
+  if (path === "/api/pack-proofs") {
+    if (method === "GET") return getPackProofs(request, tenant, env);
+    if (method === "POST") return createPackProof(request, tenant, env);
+  }
+
   // ── FBA ───────────────────────────────────────────────────────
   if (path === "/api/fba") {
     const denied = requireFeature(tenant, "fba");
@@ -1968,6 +1974,73 @@ async function ensureReceivingTable(env) {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`
   ).run();
+}
+
+async function ensurePackProofTable(env) {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS pack_proofs (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      tracking TEXT NOT NULL,
+      carrier TEXT,
+      packer TEXT,
+      sku TEXT,
+      raw_scan TEXT,
+      packed_at TEXT NOT NULL
+    )`
+  ).run();
+}
+
+async function getPackProofs(request, tenant, env) {
+  await ensurePackProofTable(env);
+  await env.DB.prepare(
+    `DELETE FROM pack_proofs WHERE tenant_id = ? AND packed_at < datetime('now', '-45 days')`
+  ).bind(tenant.id).run();
+  const url = new URL(request.url);
+  const tracking = (url.searchParams.get("tracking") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  let results;
+  if (tracking) {
+    const like = "%" + tracking + "%";
+    results = (await env.DB.prepare(
+      `SELECT tracking, carrier, packer, sku, raw_scan, packed_at
+       FROM pack_proofs
+       WHERE tenant_id = ? AND (
+         REPLACE(UPPER(tracking), ' ', '') LIKE ? OR REPLACE(UPPER(raw_scan), ' ', '') LIKE ?
+       )
+       ORDER BY packed_at DESC LIMIT 20`
+    ).bind(tenant.id, like, like).all()).results;
+  } else {
+    results = (await env.DB.prepare(
+      `SELECT tracking, carrier, packer, sku, raw_scan, packed_at
+       FROM pack_proofs WHERE tenant_id = ?
+       ORDER BY packed_at DESC LIMIT 5000`
+    ).bind(tenant.id).all()).results;
+  }
+  return json({ proofs: results, days: 45 });
+}
+
+async function createPackProof(request, tenant, env) {
+  await ensurePackProofTable(env);
+  const b = await request.json().catch(() => ({}));
+  if (!b.tracking) return err("tracking is required");
+  const packedAt = b.packed_at || new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO pack_proofs (id, tenant_id, tracking, carrier, packer, sku, raw_scan, packed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(
+    uuid(),
+    tenant.id,
+    String(b.tracking).slice(0, 80),
+    b.carrier || "",
+    b.packer || "",
+    b.sku || "",
+    b.raw || b.raw_scan || "",
+    packedAt
+  ).run();
+  await env.DB.prepare(
+    `DELETE FROM pack_proofs WHERE tenant_id = ? AND packed_at < datetime('now', '-45 days')`
+  ).bind(tenant.id).run();
+  return json({ ok: true }, 201);
 }
 
 async function getReceiving(tenant, env) {
