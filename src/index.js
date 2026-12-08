@@ -445,7 +445,12 @@ async function handleRequest(request, env, ctx) {
     );
   }
   // A trial tenant whose 14 days have run out and never subscribed.
-  if (tenant.plan === "trial" && !tenantIsActive(tenant)) {
+  // Billing stays open so they can pay. Everything else stays closed.
+  const billingPath =
+    path === "/api/billing/status" ||
+    path === "/api/billing/checkout" ||
+    path === "/api/billing/portal";
+  if (tenant.plan === "trial" && !tenantIsActive(tenant) && !billingPath) {
     return err(
       "Your free trial has ended — choose a plan at app.wareplatform.com/billing.html to continue",
       402
@@ -680,7 +685,7 @@ async function handleRequest(request, env, ctx) {
 
   // ── Orders ────────────────────────────────────────────────────
   if (path === "/api/orders") {
-    if (method === "GET") return getOrders(tenant, env);
+    if (method === "GET") return getOrders(request, tenant, env);
     if (method === "POST") return createOrders(request, tenant, env);
   }
   const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
@@ -788,20 +793,22 @@ async function handleRequest(request, env, ctx) {
     const tracking = (url.searchParams.get("tracking") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
     if (!tracking || tracking.length < 8) return err("tracking is required");
     let order = await env.DB.prepare(
-      `SELECT * FROM orders WHERE tenant_id = ? AND REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') = ?
+      `SELECT * FROM orders WHERE tenant_id = ? AND tracking = ?
        ORDER BY imported_at DESC LIMIT 1`
     )
       .bind(tenant.id, tracking)
       .first();
     if (!order) {
       order = await env.DB.prepare(
-        `SELECT * FROM orders WHERE tenant_id = ? AND length(tracking) >= 8 AND (
-           REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') LIKE '%' || ? || '%'
+        `SELECT * FROM orders WHERE tenant_id = ? AND imported_at >= date('now', '-14 day')
+           AND length(tracking) >= 8 AND (
+           REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') = ?
+           OR REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') LIKE '%' || ? || '%'
            OR ? LIKE '%' || REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') || '%'
          )
          ORDER BY imported_at DESC LIMIT 1`
       )
-        .bind(tenant.id, tracking, tracking)
+        .bind(tenant.id, tracking, tracking, tracking)
         .first();
     }
     if (!order) return json({ order: null });
@@ -811,6 +818,10 @@ async function handleRequest(request, env, ctx) {
       .bind(tenant.id, order.id)
       .all();
     return json({ order: { ...order, skus } });
+  }
+
+  if (path === "/api/orders/status" && method === "GET") {
+    return getOrderStatus(request, tenant, env);
   }
 
   // ── Out-of-stock log — kept indefinitely (at least 7 days, no auto-purge) ──
@@ -1499,17 +1510,59 @@ async function updateSession(request, tenant, sessionId, env) {
 
 // ── Orders ────────────────────────────────────────────────────────
 
-async function getOrders(tenant, env) {
-  const { results: orders } = await env.DB.prepare(
-    `SELECT * FROM orders WHERE tenant_id = ? ORDER BY imported_at DESC`
+let orderDayIndexReady = false;
+async function ensureOrderDayIndex(env) {
+  if (orderDayIndexReady) return;
+  await env.DB.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_orders_tenant_day ON orders(tenant_id, imported_at)`
+  ).run();
+  orderDayIndexReady = true;
+}
+
+async function getOrderStatus(request, tenant, env) {
+  await ensureOrderDayIndex(env);
+  const day = new URL(request.url).searchParams.get("day") || "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return err("day is required");
+  const { results } = await env.DB.prepare(
+    `SELECT tracking, status, packed_by, completed_at
+     FROM orders
+     WHERE tenant_id = ? AND imported_at >= ? AND imported_at < date(?, '+1 day')
+       AND status IN ('done', 'oos')
+     LIMIT 2000`
   )
-    .bind(tenant.id)
+    .bind(tenant.id, day, day)
     .all();
-  const { results: skus } = await env.DB.prepare(
-    `SELECT * FROM order_skus WHERE tenant_id = ?`
-  )
-    .bind(tenant.id)
-    .all();
+  return json({ orders: results || [] });
+}
+
+async function getOrders(request, tenant, env) {
+  await ensureOrderDayIndex(env);
+  const url = new URL(request.url);
+  const day = url.searchParams.get("day") || "";
+  let orderSql = `SELECT * FROM orders WHERE tenant_id = ?`;
+  const params = [tenant.id];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    orderSql += ` AND imported_at >= ? AND imported_at < date(?, '+1 day')`;
+    params.push(day, day);
+  } else {
+    orderSql += ` AND imported_at >= date('now', '-1 day')`;
+  }
+  orderSql += ` ORDER BY imported_at DESC LIMIT 2000`;
+  const { results: orders } = await env.DB.prepare(orderSql).bind(...params).all();
+  if (!orders.length) return json({ orders: [] });
+
+  let skuSql = `SELECT s.order_id, s.sku, s.qty
+     FROM order_skus s
+     INNER JOIN orders o ON o.id = s.order_id AND o.tenant_id = s.tenant_id
+     WHERE s.tenant_id = ?`;
+  const skuParams = [tenant.id];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    skuSql += ` AND o.imported_at >= ? AND o.imported_at < date(?, '+1 day')`;
+    skuParams.push(day, day);
+  } else {
+    skuSql += ` AND o.imported_at >= date('now', '-1 day')`;
+  }
+  const { results: skus } = await env.DB.prepare(skuSql).bind(...skuParams).all();
   const skuMap = {};
   for (const s of skus) {
     if (!skuMap[s.order_id]) skuMap[s.order_id] = [];
@@ -1663,11 +1716,15 @@ async function v1GetOrders(request, tenant, env) {
   query += ` ORDER BY imported_at DESC LIMIT 500`;
 
   const { results: orders } = await env.DB.prepare(query).bind(...params).all();
-  const { results: skus } = await env.DB.prepare(
-    `SELECT * FROM order_skus WHERE tenant_id = ?`
-  )
-    .bind(tenant.id)
-    .all();
+  if (!orders.length) return json({ orders: [] });
+  let skuSql = `SELECT s.order_id, s.sku, s.qty
+     FROM order_skus s
+     INNER JOIN orders o ON o.id = s.order_id AND o.tenant_id = s.tenant_id
+     WHERE s.tenant_id = ?`;
+  const skuParams = [tenant.id];
+  if (since) { skuSql += ` AND o.imported_at >= ?`; skuParams.push(since); }
+  if (status) { skuSql += ` AND o.status = ?`; skuParams.push(status); }
+  const { results: skus } = await env.DB.prepare(skuSql).bind(...skuParams).all();
   const skuMap = {};
   for (const s of skus) {
     if (!skuMap[s.order_id]) skuMap[s.order_id] = [];
