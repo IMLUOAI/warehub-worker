@@ -1511,6 +1511,11 @@ async function updateSession(request, tenant, sessionId, env) {
 // ── Orders ────────────────────────────────────────────────────────
 
 let orderDayIndexReady = false;
+function shiftISODate(day, delta) {
+  const parts = String(day || "").split("-").map(Number);
+  const dt = new Date(Date.UTC(parts[0], (parts[1] || 1) - 1, (parts[2] || 1) + delta));
+  return dt.toISOString().slice(0, 10);
+}
 async function ensureOrderDayIndex(env) {
   if (orderDayIndexReady) return;
   await env.DB.prepare(
@@ -1542,10 +1547,24 @@ async function getOrders(request, tenant, env) {
   let orderSql = `SELECT * FROM orders WHERE tenant_id = ?`;
   const params = [tenant.id];
   if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
-    orderSql += ` AND imported_at >= ? AND imported_at < date(?, '+1 day')`;
-    params.push(day, day);
+    const next = shiftISODate(day, 1);
+    const prev = shiftISODate(day, -1);
+    orderSql += ` AND (
+      (imported_at >= ? AND imported_at < ?)
+      OR (
+        imported_at >= ? AND imported_at < ?
+        AND lower(coalesce(status, 'pending')) NOT IN ('done', 'oos')
+      )
+    )`;
+    params.push(day, next, prev, day);
   } else {
-    orderSql += ` AND imported_at >= date('now', '-1 day')`;
+    orderSql += ` AND (
+      imported_at >= date('now', '-1 day')
+      OR (
+        imported_at >= date('now', '-2 day')
+        AND lower(coalesce(status, 'pending')) NOT IN ('done', 'oos')
+      )
+    )`;
   }
   orderSql += ` ORDER BY imported_at DESC LIMIT 2000`;
   const { results: orders } = await env.DB.prepare(orderSql).bind(...params).all();
@@ -1557,10 +1576,10 @@ async function getOrders(request, tenant, env) {
      WHERE s.tenant_id = ?`;
   const skuParams = [tenant.id];
   if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
-    skuSql += ` AND o.imported_at >= ? AND o.imported_at < date(?, '+1 day')`;
-    skuParams.push(day, day);
+    skuSql += ` AND o.imported_at >= ? AND o.imported_at < ?`;
+    skuParams.push(shiftISODate(day, -1), shiftISODate(day, 1));
   } else {
-    skuSql += ` AND o.imported_at >= date('now', '-1 day')`;
+    skuSql += ` AND o.imported_at >= date('now', '-2 day')`;
   }
   const { results: skus } = await env.DB.prepare(skuSql).bind(...skuParams).all();
   const skuMap = {};
