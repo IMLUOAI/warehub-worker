@@ -2087,10 +2087,12 @@ async function getPackProofs(request, tenant, env) {
       `SELECT tracking, carrier, packer, sku, raw_scan, packed_at
        FROM pack_proofs
        WHERE tenant_id = ? AND (
-         REPLACE(UPPER(tracking), ' ', '') LIKE ? OR REPLACE(UPPER(raw_scan), ' ', '') LIKE ?
+         REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') LIKE ?
+         OR REPLACE(REPLACE(UPPER(IFNULL(raw_scan, '')), '-', ''), ' ', '') LIKE ?
+         OR ? LIKE '%' || REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') || '%'
        )
        ORDER BY packed_at DESC LIMIT 20`
-    ).bind(tenant.id, like, like).all()).results;
+    ).bind(tenant.id, like, like, tracking).all()).results;
   } else {
     results = (await env.DB.prepare(
       `SELECT tracking, carrier, packer, sku, raw_scan, packed_at
