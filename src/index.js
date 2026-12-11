@@ -1601,6 +1601,7 @@ async function createOrders(request, tenant, env) {
   let inserted = 0;
   let skippedDuplicates = 0;
   const insertedOrders = [];
+  const duplicates = [];
 
   // Process in chunks so each round-trip stays a reasonable size, but far
   // fewer round-trips overall than one-per-order — a 1000+ order batch
@@ -1617,16 +1618,18 @@ async function createOrders(request, tenant, env) {
     // exist, instead of one SELECT per order.
     const placeholders = trackings.map(() => "?").join(",");
     const { results: existingRows } = await env.DB.prepare(
-      `SELECT tracking FROM orders WHERE tenant_id = ? AND tracking IN (${placeholders})`
+      `SELECT tracking, status, imported_at FROM orders WHERE tenant_id = ? AND tracking IN (${placeholders})`
     )
       .bind(tenant.id, ...trackings)
       .all();
-    const existingSet = new Set(existingRows.map((r) => r.tracking));
+    const existingByTracking = {};
+    for (const row of existingRows) existingByTracking[row.tracking] = row;
 
     const statements = [];
     for (const o of chunk) {
-      if (existingSet.has(o.tracking)) {
+      if (existingByTracking[o.tracking]) {
         skippedDuplicates++;
+        duplicates.push(existingByTracking[o.tracking]);
         continue;
       }
       const id = uuid();
@@ -1671,7 +1674,7 @@ async function createOrders(request, tenant, env) {
   if (insertedOrders.length) {
     fireWebhookEvent(tenant.id, "order.created", { orders: insertedOrders }, env).catch(() => {});
   }
-  return json({ inserted, skippedDuplicates }, 201);
+  return json({ inserted, skippedDuplicates, duplicates }, 201);
 }
 
 async function updateOrder(request, tenant, orderId, env) {
