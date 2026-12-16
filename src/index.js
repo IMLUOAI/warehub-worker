@@ -1975,9 +1975,15 @@ async function v1UpdateOrder(request, tenant, orderId, env) {
 }
 
 async function deleteOrder(tenant, orderId, env) {
-  await env.DB.prepare(`DELETE FROM orders WHERE id = ? AND tenant_id = ?`)
+  if (!orderId) return err("id is required");
+  await env.DB.prepare(`DELETE FROM order_skus WHERE order_id = ? AND tenant_id = ?`)
     .bind(orderId, tenant.id)
     .run();
+  const result = await env.DB.prepare(`DELETE FROM orders WHERE id = ? AND tenant_id = ?`)
+    .bind(orderId, tenant.id)
+    .run();
+  const changes = result && result.meta ? Number(result.meta.changes || 0) : 0;
+  if (!changes) return err("That order was not found", 404);
   return json({ ok: true });
 }
 
