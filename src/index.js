@@ -688,6 +688,9 @@ async function handleRequest(request, env, ctx) {
     if (method === "GET") return getOrders(request, tenant, env);
     if (method === "POST") return createOrders(request, tenant, env);
   }
+  if (path === "/api/external-orders/test" && method === "POST") {
+    return createExternalTestOrder(tenant, env);
+  }
   const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
   if (orderMatch) {
     const id = orderMatch[1];
@@ -696,6 +699,9 @@ async function handleRequest(request, env, ctx) {
   }
   if (path === "/api/orders/clear" && method === "POST") {
     return clearOrders(tenant, env);
+  }
+  if (path === "/api/orders/close-day" && method === "POST") {
+    return closeImportDay(request, tenant, env);
   }
 
   // ── Vehicle ───────────────────────────────────────────────────
@@ -1521,7 +1527,56 @@ async function ensureOrderDayIndex(env) {
   await env.DB.prepare(
     `CREATE INDEX IF NOT EXISTS idx_orders_tenant_day ON orders(tenant_id, imported_at)`
   ).run();
+  await ensureExternalOrderColumns(env);
   orderDayIndexReady = true;
+}
+
+let externalColsReady = false;
+async function ensureExternalOrderColumns(env) {
+  if (externalColsReady) return;
+  const cols = [
+    ["source", "TEXT DEFAULT 'label'"],
+    ["buyer_name", "TEXT"],
+    ["buyer_email", "TEXT"],
+    ["ship_address", "TEXT"],
+    ["ship_city", "TEXT"],
+    ["ship_state", "TEXT"],
+    ["ship_zip", "TEXT"],
+    ["order_total_cents", "INTEGER"],
+    ["external_id", "TEXT"],
+    ["paid_at", "TEXT"],
+    ["currency", "TEXT"],
+    ["external_order_number", "TEXT"],
+    ["note", "TEXT"],
+  ];
+  for (const [name, def] of cols) {
+    try { await env.DB.prepare(`ALTER TABLE orders ADD COLUMN ${name} ${def}`).run(); } catch (e) {}
+  }
+  try {
+    await env.DB.prepare(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_external ON orders(tenant_id, external_id) WHERE external_id IS NOT NULL`
+    ).run();
+  } catch (e) {}
+  externalColsReady = true;
+}
+
+function isExternalPayload(o) {
+  if (!o || typeof o !== "object") return false;
+  if (String(o.externalId || o.external_id || "").trim()) return true;
+  const src = String(o.source || "").trim().toLowerCase();
+  return !!src && src !== "label";
+}
+
+function externalOrderError(o, i) {
+  if (!o || typeof o !== "object") return `orders[${i}] is not an object`;
+  const tracking = String(o.tracking || "").trim();
+  const externalId = String(o.externalId || o.external_id || "").trim();
+  if (isExternalPayload(o)) {
+    if (!externalId && !tracking) return `orders[${i}] needs externalId or a tracking number`;
+    return "";
+  }
+  if (!tracking) return `orders[${i}] tracking is required`;
+  return "";
 }
 
 async function getOrderStatus(request, tenant, env) {
@@ -1555,6 +1610,10 @@ async function getOrders(request, tenant, env) {
         imported_at >= ? AND imported_at < ?
         AND lower(coalesce(status, 'pending')) NOT IN ('done', 'oos')
       )
+      OR (
+        coalesce(source, 'label') != 'label'
+        AND lower(coalesce(status, 'pending')) NOT IN ('done', 'oos')
+      )
     )`;
     params.push(day, next, prev, day);
   } else {
@@ -1576,7 +1635,13 @@ async function getOrders(request, tenant, env) {
      WHERE s.tenant_id = ?`;
   const skuParams = [tenant.id];
   if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
-    skuSql += ` AND o.imported_at >= ? AND o.imported_at < ?`;
+    skuSql += ` AND (
+      (o.imported_at >= ? AND o.imported_at < ?)
+      OR (
+        coalesce(o.source, 'label') != 'label'
+        AND lower(coalesce(o.status, 'pending')) NOT IN ('done', 'oos')
+      )
+    )`;
     skuParams.push(shiftISODate(day, -1), shiftISODate(day, 1));
   } else {
     skuSql += ` AND o.imported_at >= date('now', '-2 day')`;
@@ -1593,29 +1658,29 @@ async function getOrders(request, tenant, env) {
 }
 
 async function createOrders(request, tenant, env) {
+  await ensureExternalOrderColumns(env);
   const b = await request.json().catch(() => ({}));
   if (!Array.isArray(b.orders) || !b.orders.length)
     return err("orders array required");
 
-  const validOrders = b.orders.filter((o) => o.tracking);
+  const problems = [];
+  b.orders.forEach((o, i) => {
+    const msg = externalOrderError(o, i);
+    if (msg) problems.push(msg);
+  });
+  if (problems.length) return err(problems.join("; "));
+
+  const labelOrders = b.orders.filter((o) => !isExternalPayload(o));
+  const externalOrders = b.orders.filter((o) => isExternalPayload(o));
   let inserted = 0;
   let skippedDuplicates = 0;
   const insertedOrders = [];
   const duplicates = [];
 
-  // Process in chunks so each round-trip stays a reasonable size, but far
-  // fewer round-trips overall than one-per-order — a 1000+ order batch
-  // (which used to mean 2000+ sequential DB calls, taking well over a
-  // minute) now takes a small handful of batched calls, typically just a
-  // few seconds. This matters because until sync finishes, that batch's
-  // orders aren't yet findable via the Out-of-Stock lookup tool.
   const CHUNK = 50;
-  for (let i = 0; i < validOrders.length; i += CHUNK) {
-    const chunk = validOrders.slice(i, i + CHUNK);
-    const trackings = chunk.map((o) => o.tracking);
-
-    // One round-trip to find which of this chunk's tracking numbers already
-    // exist, instead of one SELECT per order.
+  for (let i = 0; i < labelOrders.length; i += CHUNK) {
+    const chunk = labelOrders.slice(i, i + CHUNK);
+    const trackings = chunk.map((o) => String(o.tracking).trim());
     const placeholders = trackings.map(() => "?").join(",");
     const { results: existingRows } = await env.DB.prepare(
       `SELECT tracking, status, imported_at FROM orders WHERE tenant_id = ? AND tracking IN (${placeholders})`
@@ -1627,9 +1692,10 @@ async function createOrders(request, tenant, env) {
 
     const statements = [];
     for (const o of chunk) {
-      if (existingByTracking[o.tracking]) {
+      const tracking = String(o.tracking).trim();
+      if (existingByTracking[tracking]) {
         skippedDuplicates++;
-        duplicates.push(existingByTracking[o.tracking]);
+        duplicates.push(existingByTracking[tracking]);
         continue;
       }
       const id = uuid();
@@ -1640,41 +1706,179 @@ async function createOrders(request, tenant, env) {
       if (importedAt) {
         statements.push(
           env.DB.prepare(
-            `INSERT INTO orders (id, tenant_id, tracking, carrier, shelf, status, imported_at)
-             VALUES (?, ?, ?, ?, ?, 'pending', ?)`
-          ).bind(id, tenant.id, o.tracking, o.carrier || "Unknown", o.shelf || null, importedAt)
+            `INSERT INTO orders (id, tenant_id, tracking, carrier, shelf, status, imported_at, source)
+             VALUES (?, ?, ?, ?, ?, 'pending', ?, 'label')`
+          ).bind(id, tenant.id, tracking, o.carrier || "Unknown", o.shelf || null, importedAt)
         );
       } else {
         statements.push(
           env.DB.prepare(
-            `INSERT INTO orders (id, tenant_id, tracking, carrier, shelf, status)
-             VALUES (?, ?, ?, ?, ?, 'pending')`
-          ).bind(id, tenant.id, o.tracking, o.carrier || "Unknown", o.shelf || null)
+            `INSERT INTO orders (id, tenant_id, tracking, carrier, shelf, status, source)
+             VALUES (?, ?, ?, ?, ?, 'pending', 'label')`
+          ).bind(id, tenant.id, tracking, o.carrier || "Unknown", o.shelf || null)
         );
       }
       if (o.skus && o.skus.length) {
         for (const s of o.skus) {
+          if (!s || !s.sku) continue;
           statements.push(
             env.DB.prepare(
               `INSERT INTO order_skus (id, tenant_id, order_id, sku, qty)
                VALUES (?, ?, ?, ?, ?)`
-            ).bind(uuid(), tenant.id, id, s.sku, s.qty || 1)
+            ).bind(uuid(), tenant.id, id, String(s.sku), s.qty || 1)
           );
         }
       }
-      insertedOrders.push({ id, tracking: o.tracking, carrier: o.carrier || "Unknown" });
+      insertedOrders.push({ id, tracking, carrier: o.carrier || "Unknown" });
       inserted++;
     }
+    if (statements.length) await env.DB.batch(statements);
+  }
 
-    if (statements.length) {
-      await env.DB.batch(statements);
+  for (const o of externalOrders) {
+    const externalId = String(o.externalId || o.external_id || "").trim();
+    const tracking = String(o.tracking || "").trim();
+    let existing = null;
+    if (externalId) {
+      existing = await env.DB.prepare(
+        `SELECT tracking, status, imported_at, external_id FROM orders WHERE tenant_id = ? AND external_id = ?`
+      ).bind(tenant.id, externalId).first();
+    } else if (tracking) {
+      existing = await env.DB.prepare(
+        `SELECT tracking, status, imported_at, external_id FROM orders WHERE tenant_id = ? AND tracking = ?`
+      ).bind(tenant.id, tracking).first();
     }
+    if (existing) {
+      skippedDuplicates++;
+      duplicates.push(existing);
+      continue;
+    }
+    const id = uuid();
+    const cents = o.orderTotalCents != null ? o.orderTotalCents : o.order_total_cents;
+    const total = cents == null || cents === "" || Number.isNaN(Number(cents)) ? null : Math.round(Number(cents));
+    const storedTracking = tracking || ("ext:" + externalId);
+    try {
+      await env.DB.prepare(
+        `INSERT INTO orders (
+           id, tenant_id, tracking, carrier, shelf, status, source,
+           buyer_name, buyer_email, ship_address, ship_city, ship_state, ship_zip,
+           order_total_cents, external_id, paid_at, currency, external_order_number, note
+         ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id, tenant.id, storedTracking, o.carrier || "", o.shelf || null,
+        String(o.source || "website").slice(0, 40),
+        o.buyerName || o.buyer_name || null,
+        o.buyerEmail || o.buyer_email || null,
+        o.shipAddress || o.ship_address || null,
+        o.shipCity || o.ship_city || null,
+        o.shipState || o.ship_state || null,
+        o.shipZip || o.ship_zip || null,
+        total,
+        externalId || null,
+        o.paidAt || o.paid_at || null,
+        String(o.currency || "USD").slice(0, 8),
+        o.externalOrderNumber || o.external_order_number || null,
+        o.note || null
+      ).run();
+    } catch (e) {
+      return err("Could not save website order " + (externalId || tracking) + ": " + (e && e.message ? e.message : "database rejected the row"));
+    }
+    if (o.skus && o.skus.length) {
+      const skuStmts = [];
+      for (const s of o.skus) {
+        if (!s || !s.sku) continue;
+        skuStmts.push(
+          env.DB.prepare(
+            `INSERT INTO order_skus (id, tenant_id, order_id, sku, qty) VALUES (?, ?, ?, ?, ?)`
+          ).bind(uuid(), tenant.id, id, String(s.sku), s.qty || 1)
+        );
+      }
+      if (skuStmts.length) await env.DB.batch(skuStmts);
+    }
+    insertedOrders.push({ id, tracking: storedTracking, carrier: o.carrier || "", externalId });
+    inserted++;
   }
 
   if (insertedOrders.length) {
     fireWebhookEvent(tenant.id, "order.created", { orders: insertedOrders }, env).catch(() => {});
   }
+  if (!inserted && !skippedDuplicates) {
+    return err("No order was saved and none was a duplicate. Nothing was dropped silently.");
+  }
   return json({ inserted, skippedDuplicates, duplicates }, 201);
+}
+
+async function createExternalTestOrder(tenant, env) {
+  const externalId = "test-" + uuid();
+  const fake = {
+    orders: [{
+      source: "test",
+      externalId,
+      externalOrderNumber: "TEST",
+      buyerName: "Test Buyer",
+      buyerEmail: "test@example.com",
+      shipAddress: "123 Test St",
+      shipCity: "Plano",
+      shipState: "TX",
+      shipZip: "75074",
+      orderTotalCents: 100,
+      currency: "USD",
+      paidAt: new Date().toISOString(),
+      note: "TEST — safe to delete",
+      skus: [{ sku: "TEST-SKU", qty: 1 }],
+    }],
+  };
+  const request = new Request("https://warehub.local/api/orders", {
+    method: "POST",
+    body: JSON.stringify(fake),
+  });
+  return createOrders(request, tenant, env);
+}
+
+async function closeImportDay(request, tenant, env) {
+  const b = await request.json().catch(() => ({}));
+  const day = String(b.day || "");
+  const clientToday = String(b.today || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return err("day is required");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clientToday) && day >= clientToday) {
+    return err("Only a finished import day can be closed");
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT id, tracking, carrier, status, completed_at FROM orders
+     WHERE tenant_id = ? AND date(imported_at) = ?
+       AND (source IS NULL OR source = '' OR source = 'label')`
+  ).bind(tenant.id, day).all();
+  const rows = results || [];
+  if (!rows.length) return json({ updated: 0, proofs: 0, day });
+  await ensurePackProofTable(env);
+  const packedAt = day + "T23:00:00.000Z";
+  const packer = "batch " + day;
+  const statements = [];
+  let updated = 0;
+  for (const row of rows) {
+    if (row.status === "pending") {
+      updated++;
+      statements.push(
+        env.DB.prepare(
+          `UPDATE orders SET status = 'done', completed_at = ?, packed_by = COALESCE(packed_by, ?)
+           WHERE id = ? AND tenant_id = ? AND status = 'pending'`
+        ).bind(row.completed_at || packedAt, packer, row.id, tenant.id)
+      );
+    }
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO pack_proofs (id, tenant_id, tracking, carrier, packer, sku, raw_scan, packed_at)
+         SELECT ?, ?, ?, ?, ?, '', 'closed with the imported day', ?
+         WHERE NOT EXISTS (
+           SELECT 1 FROM pack_proofs WHERE tenant_id = ? AND tracking = ?
+         )`
+      ).bind(uuid(), tenant.id, row.tracking, row.carrier || "", packer, row.completed_at || packedAt, tenant.id, row.tracking)
+    );
+  }
+  for (let i = 0; i < statements.length; i += 40) {
+    await env.DB.batch(statements.slice(i, i + 40));
+  }
+  return json({ updated, proofs: rows.length, day });
 }
 
 async function updateOrder(request, tenant, orderId, env) {
@@ -1685,6 +1889,8 @@ async function updateOrder(request, tenant, orderId, env) {
     "packed_by",
     "completed_at",
     "shelf",
+    "tracking",
+    "carrier",
   ];
   const fields = [],
     values = [];
@@ -1721,6 +1927,7 @@ async function updateOrder(request, tenant, orderId, env) {
 // ══════════════════════════════════════════════════════════════════
 
 async function v1GetOrders(request, tenant, env) {
+  await ensureExternalOrderColumns(env);
   const url = new URL(request.url);
   const since = url.searchParams.get("since"); // ISO timestamp, optional
   const status = url.searchParams.get("status"); // 'pending' | 'done', optional
