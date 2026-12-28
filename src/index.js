@@ -1581,31 +1581,53 @@ function normalizeTracking(s) {
 function isUspsPic(v) {
   return /^9[2345]\d{18}$/.test(v) || /^9[2345]\d{20}$/.test(v) || /^9[2345]\d{24}$/.test(v);
 }
+function uspsPicOk(pic) {
+  if (!isUspsPic(pic)) return false;
+  const body = pic.slice(0, -1);
+  let sum = 0;
+  let weight = 3;
+  for (let i = body.length - 1; i >= 0; i--) {
+    sum += (body.charCodeAt(i) - 48) * weight;
+    weight = weight === 3 ? 1 : 3;
+  }
+  return (10 - (sum % 10)) % 10 === pic.charCodeAt(pic.length - 1) - 48;
+}
 function extractTrackingCandidates(rawText) {
-  const text = normalizeTracking(rawText);
   const found = {};
   function add(v) {
     v = normalizeTracking(v);
-    if (v) found[v] = 1;
+    if (!v || found[v]) return;
+    if (/^1Z[0-9A-Z]{16}$/.test(v) || isUspsPic(v)) found[v] = 1;
   }
-  let m;
+  const text = String(rawText || "");
+  const alnum = normalizeTracking(text);
   const reZ = /1Z[0-9A-Z]{16}/g;
-  while ((m = reZ.exec(text))) add(m[0]);
-  function addBounded(re) {
-    re.lastIndex = 0;
-    while ((m = re.exec(text))) add(m[1]);
-  }
-  addBounded(/(?:^|[^0-9])(9[2345]\d{24})(?!\d)/g);
-  addBounded(/(?:^|[^0-9])(9[2345]\d{20})(?!\d)/g);
-  addBounded(/(?:^|[^0-9])(9[2345]\d{18})(?!\d)/g);
-  const re420 = /420\d{5}(9[2345]\d{18,24})/g;
-  while ((m = re420.exec(text))) {
-    if (m[1].length === 20 || m[1].length === 22 || m[1].length === 26) add(m[1]);
-  }
-  const re420z = /420\d{9}(9[2345]\d{18,24})/g;
-  while ((m = re420z.exec(text))) {
-    if (m[1].length === 20 || m[1].length === 22 || m[1].length === 26) add(m[1]);
-  }
+  let mz;
+  while ((mz = reZ.exec(alnum))) add(mz[0]);
+  text.split(/[A-Za-z]+/).forEach((part) => {
+    const digits = part.replace(/\D/g, "");
+    if (!digits) return;
+    if (/^(?:9[2345]\d{18}|9[2345]\d{20}|9[2345]\d{24})$/.test(digits)) add(digits);
+    if (digits.length < 23 || digits.length > 40 || digits.slice(0, 3) !== "420") return;
+    const rest = digits.slice(3);
+    const options = [];
+    [5, 9].forEach((zlen) => {
+      [26, 22, 20].forEach((plen) => {
+        if (rest.length < zlen + plen) return;
+        const pic = rest.substr(zlen, plen);
+        if (!isUspsPic(pic)) return;
+        let longer = false;
+        [26, 22, 20].forEach((n2) => {
+          if (n2 <= plen || rest.length < zlen + n2) return;
+          if (isUspsPic(rest.substr(zlen, n2))) longer = true;
+        });
+        if (longer) return;
+        if (options.indexOf(pic) < 0) options.push(pic);
+      });
+    });
+    const passed = options.filter(uspsPicOk);
+    (passed.length ? passed : options).forEach(add);
+  });
   return Object.keys(found);
 }
 function aliasCodesFromOrder(o) {
