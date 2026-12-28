@@ -1636,6 +1636,36 @@ function upsAccountVariants(core) {
   }
   return out;
 }
+function ups1ZOk(trk) {
+  if (!/^1Z[A-Z0-9]{16}$/.test(trk)) return false;
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const values = [2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7];
+  const map = {};
+  for (let i = 0; i < 10; i++) map[String(i)] = i;
+  for (let i = 0; i < 26; i++) map[letters.charAt(i)] = values[i];
+  const body = trk.slice(2, 17);
+  let sum = 0;
+  for (let i = 0; i < body.length; i++) {
+    const v = map[body.charAt(i)];
+    if (v == null) return false;
+    sum += i % 2 === 0 ? v : v * 2;
+  }
+  return (10 - (sum % 10)) % 10 === parseInt(trk.charAt(17), 10);
+}
+function upsMatchKey(raw) {
+  const core = upsCore(raw);
+  if (!core) return "";
+  return core.slice(0, 2) + core.slice(2, 8).replace(/O/g, "0") + core.slice(8);
+}
+function preferredUpsStored(raw) {
+  const text = storedTrackingValue(raw);
+  const core = upsCore(raw);
+  if (!core) return text || String(raw || "").trim();
+  const page = String(text || "").toUpperCase().match(/_P\d+$/);
+  const good = upsAccountVariants(core).filter(ups1ZOk);
+  const chosen = good.length === 1 ? good[0] : core;
+  return chosen + (page ? page[0] : "");
+}
 function upsIdentityCodes(raw) {
   const codes = [];
   function add(v) {
@@ -1667,6 +1697,72 @@ function upsLookupCodes(raw) {
   return codes;
 }
 const upsSuffixDone = new Map();
+const finishedProofDone = new Map();
+async function packerName(env, tenantId, packedBy) {
+  const raw = String(packedBy || "").trim();
+  if (!raw) return "";
+  const row = await env.DB.prepare(
+    `SELECT name FROM packers WHERE tenant_id = ? AND (id = ? OR lower(name) = lower(?))`
+  ).bind(tenantId, raw, raw).first();
+  return (row && row.name) || raw;
+}
+async function rememberFinishedProof(env, tenantId, order, sku) {
+  if (!order) return false;
+  await ensurePackProofTable(env);
+  const tracking = preferredUpsStored(order.tracking) || String(order.tracking || "").trim();
+  if (!tracking) return false;
+  const when = String(order.completed_at || "").trim();
+  if (!when) return false;
+  const who = await packerName(env, tenantId, order.packed_by);
+  const existing = await env.DB.prepare(
+    `SELECT id, packer FROM pack_proofs
+     WHERE tenant_id = ? AND (upper(tracking) = ? OR upper(tracking) = ?)
+     LIMIT 1`
+  ).bind(tenantId, tracking.toUpperCase(), String(order.tracking || "").toUpperCase()).first();
+  if (existing) {
+    if (who && !String(existing.packer || "").trim()) {
+      await env.DB.prepare(
+        `UPDATE pack_proofs SET packer = ? WHERE id = ? AND tenant_id = ?`
+      ).bind(who, existing.id, tenantId).run();
+    }
+    return false;
+  }
+  await env.DB.prepare(
+    `INSERT INTO pack_proofs (id, tenant_id, tracking, carrier, packer, sku, raw_scan, packed_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'packed order', ?)`
+  ).bind(
+    uuid(),
+    tenantId,
+    tracking.slice(0, 80),
+    order.carrier || "",
+    who,
+    sku || "",
+    when
+  ).run();
+  return true;
+}
+async function backfillFinishedProofs(env, tenantId) {
+  if (finishedProofDone.has(tenantId)) return finishedProofDone.get(tenantId);
+  const run = (async () => {
+    const { results } = await env.DB.prepare(
+      `SELECT id, tracking, carrier, packed_by, completed_at FROM orders
+       WHERE tenant_id = ? AND lower(status) = 'done'
+         AND completed_at IS NOT NULL AND completed_at != ''
+         AND imported_at >= datetime('now', '-3 days')`
+    ).bind(tenantId).all();
+    let made = 0;
+    for (const row of results || []) {
+      const skus = await env.DB.prepare(
+        `SELECT sku FROM order_skus WHERE tenant_id = ? AND order_id = ?`
+      ).bind(tenantId, row.id).all();
+      const sku = (skus.results || []).map((s) => s.sku).filter(Boolean).join(", ");
+      if (await rememberFinishedProof(env, tenantId, row, sku)) made++;
+    }
+    return made;
+  })();
+  finishedProofDone.set(tenantId, run);
+  return run;
+}
 async function backfillUpsCountrySuffix(env, tenantId) {
   if (upsSuffixDone.has(tenantId)) {
     await upsSuffixDone.get(tenantId);
@@ -1675,29 +1771,28 @@ async function backfillUpsCountrySuffix(env, tenantId) {
   const run = (async () => {
     const { results } = await env.DB.prepare(
       `SELECT id, tracking, status FROM orders
-       WHERE tenant_id = ?
-         AND length(tracking) = 20
-         AND upper(substr(tracking, 1, 2)) = '1Z'
-         AND upper(substr(tracking, 19, 2)) IN ('US', 'IU', 'CA', 'MX')`
+       WHERE tenant_id = ? AND upper(substr(tracking, 1, 2)) = '1Z'`
     ).bind(tenantId).all();
-    const rows = (results || []).filter((r) => /^1Z[0-9A-Z]{16}(US|IU|CA|MX)$/i.test(String(r.tracking || "")));
+    const rows = results || [];
     const pending = rows.filter((r) => !r.status || String(r.status).toLowerCase() === "pending");
     const rest = rows.filter((r) => r.status && String(r.status).toLowerCase() !== "pending");
     let changed = 0;
     for (const row of pending.concat(rest)) {
-      const tracking = String(row.tracking).toUpperCase();
-      const core = tracking.slice(0, 18);
+      const tracking = String(row.tracking || "").toUpperCase();
+      const preferred = preferredUpsStored(tracking);
+      if (!preferred || preferred === tracking) continue;
       const clash = await env.DB.prepare(
         `SELECT id FROM orders WHERE tenant_id = ? AND upper(tracking) = ? AND id != ?`
-      ).bind(tenantId, core, row.id).first();
+      ).bind(tenantId, preferred, row.id).first();
+      const keep = [tracking, upsCore(tracking), preferred].filter(Boolean);
       if (clash) {
-        await saveOrderAliases(env, tenantId, row.id, [core, tracking], "normalize");
+        await saveOrderAliases(env, tenantId, row.id, keep, "normalize");
         continue;
       }
       await env.DB.prepare(
         `UPDATE orders SET tracking = ? WHERE id = ? AND tenant_id = ?`
-      ).bind(core, row.id, tenantId).run();
-      await saveOrderAliases(env, tenantId, row.id, [tracking, core], "normalize");
+      ).bind(preferred, row.id, tenantId).run();
+      await saveOrderAliases(env, tenantId, row.id, keep, "normalize");
       changed++;
     }
     return changed;
@@ -1971,6 +2066,7 @@ async function getOrderStatus(request, tenant, env) {
 async function getOrders(request, tenant, env) {
   await ensureOrderDayIndex(env);
   const trackingNormalized = await backfillUpsCountrySuffix(env, tenant.id);
+  await backfillFinishedProofs(env, tenant.id);
   const url = new URL(request.url);
   const day = url.searchParams.get("day") || "";
   let orderSql = `SELECT * FROM orders WHERE tenant_id = ?`;
@@ -2077,17 +2173,58 @@ async function createOrders(request, tenant, env) {
     const aliasJobs = [];
     for (const o of chunk) {
       const rawTracking = String(o.tracking || "").trim();
-      const tracking = storedTrackingValue(rawTracking);
-      const codes = upsIdentityCodes(rawTracking).concat(aliasCodesFromOrder({ ...o, tracking }));
+      const tracking = preferredUpsStored(rawTracking);
+      const key = upsMatchKey(rawTracking);
+      const codes = upsLookupCodes(rawTracking).concat(aliasCodesFromOrder({ ...o, tracking }));
       const known = await ordersByCodes(env, tenant.id, codes.length ? codes : [tracking]);
-      let existing = existingByTracking[tracking] || null;
-      for (const code of codes) {
-        if (known[code]) { existing = known[code]; break; }
+      const seen = new Set();
+      let twin = null;
+      let twinCount = 0;
+      Object.keys(known).forEach((code) => {
+        const row = known[code];
+        if (!row || !row.id || seen.has(row.id)) return;
+        seen.add(row.id);
+        if (key && upsMatchKey(row.tracking) === key) {
+          twin = row;
+          twinCount++;
+        }
+      });
+      if (twinCount > 1) {
+        skippedDuplicates++;
+        duplicates.push(twin);
+        continue;
+      }
+      let existing = twinCount === 1 ? twin : null;
+      if (!existing) {
+        for (const code of upsIdentityCodes(rawTracking)) {
+          if (known[code]) { existing = known[code]; break; }
+        }
       }
       if (existing) {
         skippedDuplicates++;
         duplicates.push(existing);
-        if (existing.id) aliasJobs.push({ id: existing.id, codes, source: "import" });
+        if (existing.id) {
+          const preferred = tracking;
+          const sameKey = twinCount === 1 && upsMatchKey(existing.tracking) === key;
+          if (sameKey && preferred && String(existing.tracking || "").toUpperCase() !== preferred) {
+            const clash = await env.DB.prepare(
+              `SELECT id FROM orders WHERE tenant_id = ? AND upper(tracking) = ? AND id != ?`
+            ).bind(tenant.id, preferred, existing.id).first();
+            if (!clash) {
+              await env.DB.prepare(
+                `UPDATE orders SET tracking = ? WHERE id = ? AND tenant_id = ?`
+              ).bind(preferred, existing.id, tenant.id).run();
+            }
+          }
+          aliasJobs.push({
+            id: existing.id,
+            codes: aliasCodesFromOrder({
+              tracking: preferred,
+              trackAliases: [].concat(o.trackAliases || [], o.track_aliases || [], [rawTracking, existing.tracking]),
+            }),
+            source: "normalize",
+          });
+        }
         continue;
       }
       const id = uuid();
@@ -2242,7 +2379,7 @@ async function closeImportDay(request, tenant, env) {
     return err("Only a finished import day can be closed");
   }
   const { results } = await env.DB.prepare(
-    `SELECT id, tracking, carrier, status, completed_at FROM orders
+    `SELECT id, tracking, carrier, status, packed_by, completed_at FROM orders
      WHERE tenant_id = ? AND date(imported_at) = ?
        AND (source IS NULL OR source = '' OR source = 'label')`
   ).bind(tenant.id, day).all();
@@ -2250,33 +2387,35 @@ async function closeImportDay(request, tenant, env) {
   if (!rows.length) return json({ updated: 0, proofs: 0, day });
   await ensurePackProofTable(env);
   const packedAt = day + "T23:00:00.000Z";
-  const packer = "batch " + day;
   const statements = [];
   let updated = 0;
   for (const row of rows) {
     if (row.status === "pending") {
       updated++;
+      const who = (await packerName(env, tenant.id, row.packed_by)) || ("batch " + day);
       statements.push(
         env.DB.prepare(
           `UPDATE orders SET status = 'done', completed_at = ?, packed_by = COALESCE(packed_by, ?)
            WHERE id = ? AND tenant_id = ? AND status = 'pending'`
-        ).bind(row.completed_at || packedAt, packer, row.id, tenant.id)
+        ).bind(row.completed_at || packedAt, who, row.id, tenant.id)
       );
     }
-    statements.push(
-      env.DB.prepare(
-        `INSERT INTO pack_proofs (id, tenant_id, tracking, carrier, packer, sku, raw_scan, packed_at)
-         SELECT ?, ?, ?, ?, ?, '', 'closed with the imported day', ?
-         WHERE NOT EXISTS (
-           SELECT 1 FROM pack_proofs WHERE tenant_id = ? AND tracking = ?
-         )`
-      ).bind(uuid(), tenant.id, row.tracking, row.carrier || "", packer, row.completed_at || packedAt, tenant.id, row.tracking)
-    );
   }
   for (let i = 0; i < statements.length; i += 40) {
     await env.DB.batch(statements.slice(i, i + 40));
   }
-  return json({ updated, proofs: rows.length, day });
+  let proofs = 0;
+  for (const row of rows) {
+    const when = row.completed_at || (row.status === "pending" ? packedAt : "");
+    const who = await packerName(env, tenant.id, row.packed_by);
+    if (await rememberFinishedProof(env, tenant.id, {
+      tracking: row.tracking,
+      carrier: row.carrier,
+      packed_by: who || (row.status === "pending" ? "batch " + day : ""),
+      completed_at: when,
+    }, "")) proofs++;
+  }
+  return json({ updated, proofs, day });
 }
 
 async function updateOrder(request, tenant, orderId, env) {
@@ -2324,6 +2463,11 @@ async function updateOrder(request, tenant, orderId, env) {
       .bind(orderId, tenant.id)
       .first();
     if (order) {
+      const skus = await env.DB.prepare(
+        `SELECT sku FROM order_skus WHERE tenant_id = ? AND order_id = ?`
+      ).bind(tenant.id, order.id).all();
+      const sku = (skus.results || []).map((s) => s.sku).filter(Boolean).join(", ");
+      await rememberFinishedProof(env, tenant.id, order, sku);
       fireWebhookEvent(tenant.id, "order.completed", order, env).catch(() => {});
     }
   }
@@ -2716,17 +2860,18 @@ async function getPackProofs(request, tenant, env) {
   const tracking = (url.searchParams.get("tracking") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
   let results;
   if (tracking) {
-    const like = "%" + tracking + "%";
+    const codes = upsLookupCodes(tracking);
+    if (!codes.length) codes.push(tracking);
+    const marks = codes.map(() => "?").join(",");
     results = (await env.DB.prepare(
       `SELECT tracking, carrier, packer, sku, raw_scan, packed_at
        FROM pack_proofs
        WHERE tenant_id = ? AND (
-         REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') LIKE ?
-         OR REPLACE(REPLACE(UPPER(IFNULL(raw_scan, '')), '-', ''), ' ', '') LIKE ?
-         OR ? LIKE '%' || REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') || '%'
+         upper(replace(replace(tracking, '-', ''), ' ', '')) IN (${marks})
+         OR upper(replace(replace(ifnull(raw_scan, ''), '-', ''), ' ', '')) IN (${marks})
        )
        ORDER BY packed_at DESC LIMIT 20`
-    ).bind(tenant.id, like, like, tracking).all()).results;
+    ).bind(tenant.id, ...codes, ...codes).all()).results;
   } else {
     results = (await env.DB.prepare(
       `SELECT tracking, carrier, packer, sku, raw_scan, packed_at
