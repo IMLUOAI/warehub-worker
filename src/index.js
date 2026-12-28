@@ -805,15 +805,34 @@ async function handleRequest(request, env, ctx) {
   if (path === "/api/orders/lookup" && method === "GET") {
     const url = new URL(request.url);
     const raw = url.searchParams.get("tracking") || "";
-    const codes = extractTrackingCandidates(raw);
-    const compact = normalizeTracking(raw);
-    if (compact.length >= 8 && compact.length <= 40 && codes.indexOf(compact) < 0) codes.push(compact);
+    await backfillUpsCountrySuffix(env, tenant.id);
+    const codes = upsLookupCodes(raw);
     if (!codes.length) return err("tracking is required");
     const hits = await ordersByCodes(env, tenant.id, codes);
-    let order = null;
+    const seen = new Set();
+    const found = [];
     for (const code of codes) {
-      if (hits[code]) { order = hits[code]; break; }
+      const row = hits[code];
+      if (row && row.id && !seen.has(row.id)) {
+        seen.add(row.id);
+        found.push(row);
+      }
     }
+    let order = found[0] || null;
+    if (found.length > 1) {
+      const detailed = [];
+      for (const row of found.slice(0, 6)) {
+        const full = await env.DB.prepare(
+          `SELECT * FROM orders WHERE tenant_id = ? AND id = ?`
+        ).bind(tenant.id, row.id).first();
+        const { results: skus } = await env.DB.prepare(
+          `SELECT sku, qty FROM order_skus WHERE tenant_id = ? AND order_id = ?`
+        ).bind(tenant.id, row.id).all();
+        detailed.push({ ...(full || row), skus: skus || [], track_aliases: [] });
+      }
+      return json({ ambiguous: true, orders: detailed });
+    }
+    const compact = normalizeTracking(raw);
     if (!order && compact.length === 12) {
       order = await env.DB.prepare(
         `SELECT * FROM orders WHERE tenant_id = ? AND imported_at >= date('now', '-14 day')
@@ -1578,6 +1597,114 @@ let trackingAliasesReady = false;
 function normalizeTracking(s) {
   return String(s || "").toUpperCase().replace(/[^0-9A-Z]/g, "");
 }
+// TRACK_CANON — barcode is the 18-character 1Z. Country suffix is decoration.
+// O and 0 compare equal only in the account segment (positions 3-8).
+function storedTrackingValue(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const upper = text.toUpperCase();
+  const page = upper.match(/_P\d+$/);
+  const base = page ? upper.slice(0, upper.length - page[0].length) : upper;
+  const n = base.replace(/[^0-9A-Z]/g, "");
+  const m = n.match(/^(1Z[0-9A-Z]{16})(US|IU|CA|MX)$/);
+  if (!m) return text;
+  return m[1] + (page ? page[0] : "");
+}
+function upsCore(raw) {
+  const upper = String(raw || "").toUpperCase().trim().replace(/_P\d+$/, "");
+  const n = upper.replace(/[^0-9A-Z]/g, "");
+  const m = n.match(/^(1Z[0-9A-Z]{16})(US|IU|CA|MX)?$/);
+  return m ? m[1] : "";
+}
+function upsAccountVariants(core) {
+  if (!/^1Z[0-9A-Z]{16}$/.test(core)) return [];
+  const account = core.slice(2, 8).split("");
+  const idxs = [];
+  account.forEach((ch, i) => { if (ch === "O" || ch === "0") idxs.push(i); });
+  const out = [core];
+  const combos = 1 << Math.min(idxs.length, 6);
+  for (let mask = 1; mask < combos; mask++) {
+    const chars = account.slice();
+    for (let b = 0; b < idxs.length && b < 6; b++) {
+      if (mask & (1 << b)) {
+        const i = idxs[b];
+        chars[i] = chars[i] === "O" ? "0" : "O";
+      }
+    }
+    const v = core.slice(0, 2) + chars.join("") + core.slice(8);
+    if (out.indexOf(v) < 0) out.push(v);
+  }
+  return out;
+}
+function upsIdentityCodes(raw) {
+  const codes = [];
+  function add(v) {
+    v = normalizeTracking(v);
+    if (v && codes.indexOf(v) < 0) codes.push(v);
+  }
+  add(raw);
+  const core = upsCore(raw);
+  if (core) {
+    add(core);
+    ["US", "IU", "CA", "MX"].forEach((s) => add(core + s));
+  }
+  return codes;
+}
+function upsLookupCodes(raw) {
+  const codes = [];
+  function add(v) {
+    v = String(v || "").toUpperCase().replace(/[^0-9A-Z]/g, "");
+    if (v && v.length >= 8 && v.length <= 40 && codes.indexOf(v) < 0) codes.push(v);
+  }
+  extractTrackingCandidates(raw).forEach(add);
+  upsIdentityCodes(raw).forEach(add);
+  const core = upsCore(raw);
+  upsAccountVariants(core).forEach((variant) => {
+    if (variant === core) return;
+    add(variant);
+    ["US", "IU", "CA", "MX"].forEach((s) => add(variant + s));
+  });
+  return codes;
+}
+const upsSuffixDone = new Map();
+async function backfillUpsCountrySuffix(env, tenantId) {
+  if (upsSuffixDone.has(tenantId)) {
+    await upsSuffixDone.get(tenantId);
+    return 0;
+  }
+  const run = (async () => {
+    const { results } = await env.DB.prepare(
+      `SELECT id, tracking, status FROM orders
+       WHERE tenant_id = ?
+         AND length(tracking) = 20
+         AND upper(substr(tracking, 1, 2)) = '1Z'
+         AND upper(substr(tracking, 19, 2)) IN ('US', 'IU', 'CA', 'MX')`
+    ).bind(tenantId).all();
+    const rows = (results || []).filter((r) => /^1Z[0-9A-Z]{16}(US|IU|CA|MX)$/i.test(String(r.tracking || "")));
+    const pending = rows.filter((r) => !r.status || String(r.status).toLowerCase() === "pending");
+    const rest = rows.filter((r) => r.status && String(r.status).toLowerCase() !== "pending");
+    let changed = 0;
+    for (const row of pending.concat(rest)) {
+      const tracking = String(row.tracking).toUpperCase();
+      const core = tracking.slice(0, 18);
+      const clash = await env.DB.prepare(
+        `SELECT id FROM orders WHERE tenant_id = ? AND upper(tracking) = ? AND id != ?`
+      ).bind(tenantId, core, row.id).first();
+      if (clash) {
+        await saveOrderAliases(env, tenantId, row.id, [core, tracking], "normalize");
+        continue;
+      }
+      await env.DB.prepare(
+        `UPDATE orders SET tracking = ? WHERE id = ? AND tenant_id = ?`
+      ).bind(core, row.id, tenantId).run();
+      await saveOrderAliases(env, tenantId, row.id, [tracking, core], "normalize");
+      changed++;
+    }
+    return changed;
+  })();
+  upsSuffixDone.set(tenantId, run);
+  return run;
+}
 function isUspsPic(v) {
   return /^9[2345]\d{18}$/.test(v) || /^9[2345]\d{20}$/.test(v) || /^9[2345]\d{24}$/.test(v);
 }
@@ -1640,13 +1767,17 @@ function aliasCodesFromOrder(o) {
   const primary = normalizeTracking(o && o.tracking);
   if (primary) add(primary);
   extractTrackingCandidates(o && o.tracking).forEach(add);
+  const rawPrimary = normalizeTracking(o && o.tracking);
+  const core = upsCore(o && o.tracking);
+  if (core) add(core);
+  if (rawPrimary) add(rawPrimary);
   const extra = [].concat((o && o.trackAliases) || [], (o && o.track_aliases) || []);
   extra.forEach((v) => {
     extractTrackingCandidates(v).forEach(add);
     const n = normalizeTracking(v);
-    if (/^1Z[0-9A-Z]{16}$/.test(n) || isUspsPic(n)) add(n);
+    if (/^1Z[0-9A-Z]{16}(US|IU|CA|MX)?$/.test(n) || isUspsPic(n)) add(n);
   });
-  return found.filter((v) => v === primary || /^1Z[0-9A-Z]{16}$/.test(v) || isUspsPic(v));
+  return found.filter((v) => v === primary || /^1Z[0-9A-Z]{16}(US|IU|CA|MX)?$/.test(v) || isUspsPic(v));
 }
 async function ensureTrackingAliases(env) {
   if (trackingAliasesReady) return;
@@ -1839,6 +1970,7 @@ async function getOrderStatus(request, tenant, env) {
 
 async function getOrders(request, tenant, env) {
   await ensureOrderDayIndex(env);
+  const trackingNormalized = await backfillUpsCountrySuffix(env, tenant.id);
   const url = new URL(request.url);
   const day = url.searchParams.get("day") || "";
   let orderSql = `SELECT * FROM orders WHERE tenant_id = ?`;
@@ -1869,7 +2001,7 @@ async function getOrders(request, tenant, env) {
   }
   orderSql += ` ORDER BY imported_at DESC LIMIT 2000`;
   const { results: orders } = await env.DB.prepare(orderSql).bind(...params).all();
-  if (!orders.length) return json({ orders: [] });
+  if (!orders.length) return json({ orders: [], trackingNormalized: trackingNormalized || 0 });
 
   let skuSql = `SELECT s.order_id, s.sku, s.qty
      FROM order_skus s
@@ -1902,12 +2034,14 @@ async function getOrders(request, tenant, env) {
   for (const row of labelRows || []) hasLabel[row.order_id] = 1;
   const withAliases = await attachAliases(orders, tenant, env);
   return json({
+    trackingNormalized: trackingNormalized || 0,
     orders: withAliases.map((o) => ({ ...o, skus: skuMap[o.id] || [], has_label: hasLabel[o.id] ? 1 : 0 })),
   });
 }
 
 async function createOrders(request, tenant, env) {
   await ensureExternalOrderColumns(env);
+  await backfillUpsCountrySuffix(env, tenant.id);
   const b = await request.json().catch(() => ({}));
   if (!Array.isArray(b.orders) || !b.orders.length)
     return err("orders array required");
@@ -1942,8 +2076,9 @@ async function createOrders(request, tenant, env) {
     const statements = [];
     const aliasJobs = [];
     for (const o of chunk) {
-      const tracking = String(o.tracking).trim();
-      const codes = aliasCodesFromOrder(o);
+      const rawTracking = String(o.tracking || "").trim();
+      const tracking = storedTrackingValue(rawTracking);
+      const codes = upsIdentityCodes(rawTracking).concat(aliasCodesFromOrder({ ...o, tracking }));
       const known = await ordersByCodes(env, tenant.id, codes.length ? codes : [tracking]);
       let existing = existingByTracking[tracking] || null;
       for (const code of codes) {
