@@ -697,6 +697,12 @@ async function handleRequest(request, env, ctx) {
     if (method === "PATCH") return updateOrder(request, tenant, id, env);
     if (method === "DELETE") return deleteOrder(tenant, id, env);
   }
+  const labelMatch = path.match(/^\/api\/orders\/([^/]+)\/label$/);
+  if (labelMatch) {
+    const id = labelMatch[1];
+    if (method === "GET") return getOrderLabel(tenant, id, env);
+    if (method === "PUT" || method === "POST") return putOrderLabel(request, tenant, id, env);
+  }
   if (path === "/api/orders/clear" && method === "POST") {
     return clearOrders(tenant, env);
   }
@@ -793,37 +799,44 @@ async function handleRequest(request, env, ctx) {
     return json({ days: results });
   }
 
-  // ── Order lookup by tracking (queries DB directly, not client cache) ──
+  if (path === "/api/orders/aliases" && method === "POST") {
+    return saveAliasBatch(request, tenant, env);
+  }
   if (path === "/api/orders/lookup" && method === "GET") {
     const url = new URL(request.url);
-    const tracking = (url.searchParams.get("tracking") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
-    if (!tracking || tracking.length < 8) return err("tracking is required");
-    let order = await env.DB.prepare(
-      `SELECT * FROM orders WHERE tenant_id = ? AND tracking = ?
-       ORDER BY imported_at DESC LIMIT 1`
-    )
-      .bind(tenant.id, tracking)
-      .first();
-    if (!order) {
+    const raw = url.searchParams.get("tracking") || "";
+    const codes = extractTrackingCandidates(raw);
+    const compact = normalizeTracking(raw);
+    if (compact.length >= 8 && compact.length <= 40 && codes.indexOf(compact) < 0) codes.push(compact);
+    if (!codes.length) return err("tracking is required");
+    const hits = await ordersByCodes(env, tenant.id, codes);
+    let order = null;
+    for (const code of codes) {
+      if (hits[code]) { order = hits[code]; break; }
+    }
+    if (!order && compact.length === 12) {
       order = await env.DB.prepare(
         `SELECT * FROM orders WHERE tenant_id = ? AND imported_at >= date('now', '-14 day')
-           AND length(tracking) >= 8 AND (
-           REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') = ?
-           OR REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') LIKE '%' || ? || '%'
-           OR ? LIKE '%' || REPLACE(REPLACE(UPPER(tracking), '-', ''), ' ', '') || '%'
-         )
+           AND (
+             REPLACE(UPPER(tracking), 'FEDEX-', '') = ?
+             OR UPPER(tracking) = ?
+           )
          ORDER BY imported_at DESC LIMIT 1`
-      )
-        .bind(tenant.id, tracking, tracking, tracking)
-        .first();
+      ).bind(tenant.id, compact, "FEDEX-" + compact).first();
     }
     if (!order) return json({ order: null });
+    if (!order.carrier && order.id) {
+      order = await env.DB.prepare(
+        `SELECT * FROM orders WHERE tenant_id = ? AND id = ?`
+      ).bind(tenant.id, order.id).first();
+    }
     const { results: skus } = await env.DB.prepare(
       `SELECT sku, qty FROM order_skus WHERE tenant_id = ? AND order_id = ?`
     )
       .bind(tenant.id, order.id)
       .all();
-    return json({ order: { ...order, skus } });
+    const [withAlias] = await attachAliases([order], tenant, env);
+    return json({ order: { ...(withAlias || order), skus } });
   }
 
   if (path === "/api/orders/status" && method === "GET") {
@@ -1560,6 +1573,193 @@ async function ensureExternalOrderColumns(env) {
   externalColsReady = true;
 }
 
+let orderLabelsReady = false;
+let trackingAliasesReady = false;
+function normalizeTracking(s) {
+  return String(s || "").toUpperCase().replace(/[^0-9A-Z]/g, "");
+}
+function isUspsPic(v) {
+  return /^9[2345]\d{18}$/.test(v) || /^9[2345]\d{20}$/.test(v) || /^9[2345]\d{24}$/.test(v);
+}
+function extractTrackingCandidates(rawText) {
+  const text = normalizeTracking(rawText);
+  const found = {};
+  function add(v) {
+    v = normalizeTracking(v);
+    if (v) found[v] = 1;
+  }
+  let m;
+  const reZ = /1Z[0-9A-Z]{16}/g;
+  while ((m = reZ.exec(text))) add(m[0]);
+  function addBounded(re) {
+    re.lastIndex = 0;
+    while ((m = re.exec(text))) add(m[1]);
+  }
+  addBounded(/(?:^|[^0-9])(9[2345]\d{24})(?!\d)/g);
+  addBounded(/(?:^|[^0-9])(9[2345]\d{20})(?!\d)/g);
+  addBounded(/(?:^|[^0-9])(9[2345]\d{18})(?!\d)/g);
+  const re420 = /420\d{5}(9[2345]\d{18,24})/g;
+  while ((m = re420.exec(text))) {
+    if (m[1].length === 20 || m[1].length === 22 || m[1].length === 26) add(m[1]);
+  }
+  const re420z = /420\d{9}(9[2345]\d{18,24})/g;
+  while ((m = re420z.exec(text))) {
+    if (m[1].length === 20 || m[1].length === 22 || m[1].length === 26) add(m[1]);
+  }
+  return Object.keys(found);
+}
+function aliasCodesFromOrder(o) {
+  const found = [];
+  function add(v) {
+    const n = normalizeTracking(v);
+    if (!n || n.length < 8 || n.length > 40 || found.includes(n)) return;
+    found.push(n);
+  }
+  const primary = normalizeTracking(o && o.tracking);
+  if (primary) add(primary);
+  extractTrackingCandidates(o && o.tracking).forEach(add);
+  const extra = [].concat((o && o.trackAliases) || [], (o && o.track_aliases) || []);
+  extra.forEach((v) => {
+    extractTrackingCandidates(v).forEach(add);
+    const n = normalizeTracking(v);
+    if (/^1Z[0-9A-Z]{16}$/.test(n) || isUspsPic(n)) add(n);
+  });
+  return found.filter((v) => v === primary || /^1Z[0-9A-Z]{16}$/.test(v) || isUspsPic(v));
+}
+async function ensureTrackingAliases(env) {
+  if (trackingAliasesReady) return;
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS order_tracking_aliases (
+       order_id TEXT NOT NULL,
+       tenant_id TEXT NOT NULL,
+       tracking_normalized TEXT NOT NULL,
+       source TEXT,
+       PRIMARY KEY (order_id, tracking_normalized)
+     )`
+  ).run();
+  try {
+    await env.DB.prepare(
+      `CREATE INDEX IF NOT EXISTS idx_alias_tracking ON order_tracking_aliases(tenant_id, tracking_normalized)`
+    ).run();
+  } catch (e) {}
+  trackingAliasesReady = true;
+}
+async function saveOrderAliases(env, tenantId, orderId, codes, source) {
+  await ensureTrackingAliases(env);
+  const stmts = [];
+  for (const code of codes || []) {
+    if (!code) continue;
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO order_tracking_aliases (order_id, tenant_id, tracking_normalized, source)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(order_id, tracking_normalized) DO NOTHING`
+      ).bind(orderId, tenantId, code, source || "import")
+    );
+  }
+  for (let i = 0; i < stmts.length; i += 40) {
+    const slice = stmts.slice(i, i + 40);
+    if (slice.length) await env.DB.batch(slice);
+  }
+}
+async function ordersByCodes(env, tenantId, codes) {
+  const map = {};
+  const list = (codes || []).filter(Boolean);
+  await ensureTrackingAliases(env);
+  for (let i = 0; i < list.length; i += 60) {
+    const chunk = list.slice(i, i + 60);
+    const ph = chunk.map(() => "?").join(",");
+    const { results: direct } = await env.DB.prepare(
+      `SELECT id, tracking, status, imported_at FROM orders WHERE tenant_id = ? AND tracking IN (${ph})`
+    ).bind(tenantId, ...chunk).all();
+    for (const row of direct || []) {
+      const key = normalizeTracking(row.tracking);
+      if (key && !map[key]) map[key] = row;
+    }
+    const { results: aliased } = await env.DB.prepare(
+      `SELECT o.id, o.tracking, o.status, o.imported_at, a.tracking_normalized AS code
+       FROM order_tracking_aliases a
+       JOIN orders o ON o.id = a.order_id AND o.tenant_id = a.tenant_id
+       WHERE a.tenant_id = ? AND a.tracking_normalized IN (${ph})`
+    ).bind(tenantId, ...chunk).all();
+    for (const row of aliased || []) {
+      if (row.code && !map[row.code]) map[row.code] = row;
+    }
+  }
+  return map;
+}
+async function attachAliases(orders, tenant, env) {
+  await ensureTrackingAliases(env);
+  const ids = (orders || []).map((o) => o.id).filter(Boolean);
+  const byOrder = {};
+  for (let i = 0; i < ids.length; i += 60) {
+    const chunk = ids.slice(i, i + 60);
+    const ph = chunk.map(() => "?").join(",");
+    const { results } = await env.DB.prepare(
+      `SELECT order_id, tracking_normalized FROM order_tracking_aliases
+       WHERE tenant_id = ? AND order_id IN (${ph})`
+    ).bind(tenant.id, ...chunk).all();
+    for (const row of results || []) {
+      if (!byOrder[row.order_id]) byOrder[row.order_id] = [];
+      if (byOrder[row.order_id].indexOf(row.tracking_normalized) < 0) byOrder[row.order_id].push(row.tracking_normalized);
+    }
+  }
+  return (orders || []).map((o) => ({ ...o, track_aliases: byOrder[o.id] || [] }));
+}
+
+async function ensureOrderLabels(env) {
+  if (orderLabelsReady) return;
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS order_labels (
+       order_id TEXT PRIMARY KEY,
+       tenant_id TEXT NOT NULL,
+       pdf TEXT NOT NULL,
+       updated_at TEXT
+     )`
+  ).run();
+  orderLabelsReady = true;
+}
+
+function cleanLabelPdf(raw) {
+  var s = String(raw || "").trim();
+  var comma = s.indexOf(",");
+  if (/^data:/i.test(s) && comma >= 0) s = s.slice(comma + 1);
+  s = s.replace(/\s+/g, "");
+  if (s.length < 80 || s.length > 1200000) return "";
+  if (!/^[A-Za-z0-9+/=]+$/.test(s)) return "";
+  return s;
+}
+
+async function saveOrderLabel(env, tenantId, orderId, pdf) {
+  await ensureOrderLabels(env);
+  await env.DB.prepare(
+    `INSERT INTO order_labels (order_id, tenant_id, pdf, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(order_id) DO UPDATE SET pdf = excluded.pdf, updated_at = excluded.updated_at, tenant_id = excluded.tenant_id`
+  ).bind(orderId, tenantId, pdf, new Date().toISOString()).run();
+}
+
+async function getOrderLabel(tenant, orderId, env) {
+  await ensureOrderLabels(env);
+  const row = await env.DB.prepare(
+    `SELECT pdf FROM order_labels WHERE order_id = ? AND tenant_id = ?`
+  ).bind(orderId, tenant.id).first();
+  if (!row) return err("No label PDF on this order", 404);
+  return json({ pdf: row.pdf });
+}
+
+async function putOrderLabel(request, tenant, orderId, env) {
+  const own = await env.DB.prepare(
+    `SELECT id FROM orders WHERE id = ? AND tenant_id = ?`
+  ).bind(orderId, tenant.id).first();
+  if (!own) return err("Order not found", 404);
+  const b = await request.json().catch(() => ({}));
+  const pdf = cleanLabelPdf(b.pdf || b.labelPdf || b.label_pdf);
+  if (!pdf) return err("A label PDF is required");
+  await saveOrderLabel(env, tenant.id, orderId, pdf);
+  return json({ ok: true, hasLabel: true });
+}
+
 function isExternalPayload(o) {
   if (!o || typeof o !== "object") return false;
   if (String(o.externalId || o.external_id || "").trim()) return true;
@@ -1577,6 +1777,26 @@ function externalOrderError(o, i) {
   }
   if (!tracking) return `orders[${i}] tracking is required`;
   return "";
+}
+
+async function saveAliasBatch(request, tenant, env) {
+  const b = await request.json().catch(() => ({}));
+  const items = Array.isArray(b.items) ? b.items.slice(0, 300) : [];
+  let saved = 0;
+  for (const item of items) {
+    const codes = aliasCodesFromOrder(item);
+    if (!codes.length) continue;
+    let id = item.id || item.apiId || "";
+    if (!id) {
+      const known = await ordersByCodes(env, tenant.id, codes);
+      const hit = known[normalizeTracking(item.tracking)] || codes.map((c) => known[c]).find(Boolean);
+      if (hit) id = hit.id;
+    }
+    if (!id) continue;
+    await saveOrderAliases(env, tenant.id, id, codes, item.source || "import");
+    saved++;
+  }
+  return json({ saved });
 }
 
 async function getOrderStatus(request, tenant, env) {
@@ -1652,8 +1872,15 @@ async function getOrders(request, tenant, env) {
     if (!skuMap[s.order_id]) skuMap[s.order_id] = [];
     skuMap[s.order_id].push({ sku: s.sku, qty: s.qty });
   }
+  await ensureOrderLabels(env);
+  const { results: labelRows } = await env.DB.prepare(
+    `SELECT order_id FROM order_labels WHERE tenant_id = ?`
+  ).bind(tenant.id).all();
+  const hasLabel = {};
+  for (const row of labelRows || []) hasLabel[row.order_id] = 1;
+  const withAliases = await attachAliases(orders, tenant, env);
   return json({
-    orders: orders.map((o) => ({ ...o, skus: skuMap[o.id] || [] })),
+    orders: withAliases.map((o) => ({ ...o, skus: skuMap[o.id] || [], has_label: hasLabel[o.id] ? 1 : 0 })),
   });
 }
 
@@ -1683,7 +1910,7 @@ async function createOrders(request, tenant, env) {
     const trackings = chunk.map((o) => String(o.tracking).trim());
     const placeholders = trackings.map(() => "?").join(",");
     const { results: existingRows } = await env.DB.prepare(
-      `SELECT tracking, status, imported_at FROM orders WHERE tenant_id = ? AND tracking IN (${placeholders})`
+      `SELECT id, tracking, status, imported_at FROM orders WHERE tenant_id = ? AND tracking IN (${placeholders})`
     )
       .bind(tenant.id, ...trackings)
       .all();
@@ -1691,11 +1918,19 @@ async function createOrders(request, tenant, env) {
     for (const row of existingRows) existingByTracking[row.tracking] = row;
 
     const statements = [];
+    const aliasJobs = [];
     for (const o of chunk) {
       const tracking = String(o.tracking).trim();
-      if (existingByTracking[tracking]) {
+      const codes = aliasCodesFromOrder(o);
+      const known = await ordersByCodes(env, tenant.id, codes.length ? codes : [tracking]);
+      let existing = existingByTracking[tracking] || null;
+      for (const code of codes) {
+        if (known[code]) { existing = known[code]; break; }
+      }
+      if (existing) {
         skippedDuplicates++;
-        duplicates.push(existingByTracking[tracking]);
+        duplicates.push(existing);
+        if (existing.id) aliasJobs.push({ id: existing.id, codes, source: "import" });
         continue;
       }
       const id = uuid();
@@ -1731,8 +1966,10 @@ async function createOrders(request, tenant, env) {
       }
       insertedOrders.push({ id, tracking, carrier: o.carrier || "Unknown" });
       inserted++;
+      aliasJobs.push({ id, codes, source: "import" });
     }
     if (statements.length) await env.DB.batch(statements);
+    for (const job of aliasJobs) await saveOrderAliases(env, tenant.id, job.id, job.codes, job.source);
   }
 
   for (const o of externalOrders) {
@@ -1741,14 +1978,16 @@ async function createOrders(request, tenant, env) {
     let existing = null;
     if (externalId) {
       existing = await env.DB.prepare(
-        `SELECT tracking, status, imported_at, external_id FROM orders WHERE tenant_id = ? AND external_id = ?`
+        `SELECT id, tracking, status, imported_at, external_id FROM orders WHERE tenant_id = ? AND external_id = ?`
       ).bind(tenant.id, externalId).first();
     } else if (tracking) {
       existing = await env.DB.prepare(
-        `SELECT tracking, status, imported_at, external_id FROM orders WHERE tenant_id = ? AND tracking = ?`
+        `SELECT id, tracking, status, imported_at, external_id FROM orders WHERE tenant_id = ? AND tracking = ?`
       ).bind(tenant.id, tracking).first();
     }
     if (existing) {
+      const latePdf = cleanLabelPdf(o.labelPdf || o.label_pdf);
+      if (latePdf && existing.id) await saveOrderLabel(env, tenant.id, existing.id, latePdf);
       skippedDuplicates++;
       duplicates.push(existing);
       continue;
@@ -1795,6 +2034,8 @@ async function createOrders(request, tenant, env) {
       }
       if (skuStmts.length) await env.DB.batch(skuStmts);
     }
+    const freshPdf = cleanLabelPdf(o.labelPdf || o.label_pdf);
+    if (freshPdf) await saveOrderLabel(env, tenant.id, id, freshPdf);
     insertedOrders.push({ id, tracking: storedTracking, carrier: o.carrier || "", externalId });
     inserted++;
   }
@@ -1883,6 +2124,14 @@ async function closeImportDay(request, tenant, env) {
 
 async function updateOrder(request, tenant, orderId, env) {
   const b = await request.json().catch(() => ({}));
+  const aliasList = b.trackAliases || b.track_aliases;
+  if (Array.isArray(aliasList)) {
+    const own = await env.DB.prepare(
+      `SELECT id, tracking FROM orders WHERE id = ? AND tenant_id = ?`
+    ).bind(orderId, tenant.id).first();
+    if (!own) return err("Order not found", 404);
+    await saveOrderAliases(env, tenant.id, orderId, aliasCodesFromOrder({ tracking: own.tracking, trackAliases: aliasList }), "scan-learned");
+  }
   const allowed = [
     "status",
     "assigned_to",
@@ -1900,7 +2149,10 @@ async function updateOrder(request, tenant, orderId, env) {
       values.push(b[key]);
     }
   }
-  if (!fields.length) return err("Nothing to update");
+  if (!fields.length) {
+    if (Array.isArray(aliasList)) return json({ ok: true });
+    return err("Nothing to update");
+  }
   values.push(orderId, tenant.id);
   await env.DB.prepare(
     `UPDATE orders SET ${fields.join(", ")} WHERE id = ? AND tenant_id = ?`
@@ -1959,8 +2211,14 @@ async function v1GetOrders(request, tenant, env) {
     if (!skuMap[s.order_id]) skuMap[s.order_id] = [];
     skuMap[s.order_id].push({ sku: s.sku, qty: s.qty });
   }
+  await ensureOrderLabels(env);
+  const { results: labelRows } = await env.DB.prepare(
+    `SELECT order_id FROM order_labels WHERE tenant_id = ?`
+  ).bind(tenant.id).all();
+  const hasLabel = {};
+  for (const row of labelRows || []) hasLabel[row.order_id] = 1;
   return json({
-    orders: orders.map((o) => ({ ...o, skus: skuMap[o.id] || [] })),
+    orders: orders.map((o) => ({ ...o, skus: skuMap[o.id] || [], has_label: hasLabel[o.id] ? 1 : 0 })),
   });
 }
 
@@ -1979,6 +2237,12 @@ async function deleteOrder(tenant, orderId, env) {
   await env.DB.prepare(`DELETE FROM order_skus WHERE order_id = ? AND tenant_id = ?`)
     .bind(orderId, tenant.id)
     .run();
+  try {
+    await ensureOrderLabels(env);
+    await env.DB.prepare(`DELETE FROM order_labels WHERE order_id = ? AND tenant_id = ?`)
+      .bind(orderId, tenant.id)
+      .run();
+  } catch (e) {}
   const result = await env.DB.prepare(`DELETE FROM orders WHERE id = ? AND tenant_id = ?`)
     .bind(orderId, tenant.id)
     .run();
