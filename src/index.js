@@ -691,6 +691,11 @@ async function handleRequest(request, env, ctx) {
   }
 
   // ── Payroll (days, rates, notes — one record per account) ─────
+  if (path === "/api/payroll/receipt" && method === "PUT") {
+    const denied = requirePayroll(auth);
+    if (denied) return denied;
+    return savePayrollReceipt(request, tenant, env);
+  }
   if (path === "/api/payroll" && (method === "GET" || method === "PUT")) {
     const denied = requirePayroll(auth);
     if (denied) return denied;
@@ -1571,6 +1576,19 @@ async function ensurePayrollTable(env) {
       updated_at TEXT NOT NULL
     )`
   ).run();
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS payroll_receipts (
+      tenant_id TEXT NOT NULL,
+      employee_id TEXT NOT NULL,
+      week TEXT NOT NULL,
+      amount REAL,
+      signed_at TEXT,
+      signed_name TEXT,
+      paid_by TEXT,
+      signature TEXT,
+      PRIMARY KEY (tenant_id, employee_id, week)
+    )`
+  ).run();
 }
 
 function cleanPayrollEmployees(list) {
@@ -1610,13 +1628,59 @@ async function getPayroll(tenant, env) {
   const row = await env.DB.prepare(
     `SELECT data, updated_at FROM payroll_store WHERE tenant_id = ?`
   ).bind(tenant.id).first();
-  if (!row) return json({ employees: [], updated_at: null });
   let data = {};
-  try { data = JSON.parse(row.data || "{}"); } catch (e) { data = {}; }
+  try { data = JSON.parse((row && row.data) || "{}"); } catch (e) { data = {}; }
+  const since = new Date(Date.now() - 200 * 86400000).toISOString().slice(0, 10);
+  const { results } = await env.DB.prepare(
+    `SELECT employee_id, week, amount, signed_at, signed_name, paid_by, signature
+     FROM payroll_receipts WHERE tenant_id = ? AND week >= ?`
+  ).bind(tenant.id, since).all();
   return json({
     employees: cleanPayrollEmployees(data.employees),
-    updated_at: row.updated_at || null,
+    receipts: (results || []).map((r) => ({
+      employeeId: r.employee_id,
+      week: r.week,
+      amount: r.amount,
+      signedAt: r.signed_at,
+      signedName: r.signed_name,
+      paidBy: r.paid_by,
+      signature: r.signature,
+    })),
+    updated_at: row ? row.updated_at || null : null,
   });
+}
+
+async function savePayrollReceipt(request, tenant, env) {
+  await ensurePayrollTable(env);
+  const b = await request.json().catch(() => ({}));
+  const employeeId = String(b.employeeId || "").slice(0, 80);
+  const week = String(b.week || "");
+  const signature = String(b.signature || "");
+  if (!employeeId || !/^\d{4}-\d{2}-\d{2}$/.test(week)) return err("employee and week are required");
+  if (!signature.startsWith("data:image/png;base64,") || signature.length > 150000) {
+    return err("A signature is required");
+  }
+  await env.DB.prepare(
+    `INSERT INTO payroll_receipts
+      (tenant_id, employee_id, week, amount, signed_at, signed_name, paid_by, signature)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(tenant_id, employee_id, week) DO UPDATE SET
+       amount = excluded.amount,
+       signed_at = excluded.signed_at,
+       signed_name = excluded.signed_name,
+       paid_by = excluded.paid_by,
+       signature = excluded.signature`
+  ).bind(
+    tenant.id,
+    employeeId,
+    week,
+    Math.max(0, Number(b.amount) || 0),
+    String(b.signedAt || new Date().toISOString()).slice(0, 40),
+    String(b.signedName || "").slice(0, 80),
+    String(b.paidBy || "").slice(0, 80),
+    signature
+  ).run();
+  return json({ ok: true });
 }
 
 async function savePayroll(request, tenant, env) {
