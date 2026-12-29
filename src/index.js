@@ -683,6 +683,10 @@ async function handleRequest(request, env, ctx) {
       return updateSession(request, tenant, sessionMatch[1], env);
   }
 
+  // ── Payroll (days, rates, notes — one record per account) ─────
+  if (path === "/api/payroll" && method === "GET") return getPayroll(tenant, env);
+  if (path === "/api/payroll" && method === "PUT") return savePayroll(request, tenant, env);
+
   // ── Orders ────────────────────────────────────────────────────
   if (path === "/api/orders") {
     if (method === "GET") return getOrders(request, tenant, env, ctx);
@@ -1546,6 +1550,75 @@ async function updateSession(request, tenant, sessionId, env) {
     .bind(b.clock_out, sessionId, tenant.id)
     .run();
   return json({ ok: true });
+}
+
+async function ensurePayrollTable(env) {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS payroll_store (
+      tenant_id TEXT PRIMARY KEY,
+      data TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`
+  ).run();
+}
+
+function cleanPayrollEmployees(list) {
+  return (Array.isArray(list) ? list : []).slice(0, 200).map((e) => {
+    const days = {};
+    const srcDays = e && e.days && typeof e.days === "object" ? e.days : {};
+    Object.keys(srcDays).slice(0, 800).forEach((key) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return;
+      const cell = srcDays[key] || {};
+      days[key] = {
+        in: String(cell.in || "").slice(0, 8),
+        out: String(cell.out || "").slice(0, 8),
+        brk: Math.max(0, Number(cell.brk) || 0),
+      };
+    });
+    const notes = {};
+    const srcNotes = e && e.notes && typeof e.notes === "object" ? e.notes : {};
+    Object.keys(srcNotes).slice(0, 120).forEach((key) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return;
+      notes[key] = String(srcNotes[key] || "").slice(0, 500);
+    });
+    return {
+      id: String((e && e.id) || "").slice(0, 80),
+      name: String((e && e.name) || "").slice(0, 80),
+      role: String((e && e.role) || "Part-time").slice(0, 40),
+      rate: Math.max(0, Number(e && e.rate) || 0),
+      archived: !!(e && e.archived),
+      packerId: String((e && e.packerId) || "").slice(0, 80),
+      notes,
+      days,
+    };
+  }).filter((e) => e.id && e.name);
+}
+
+async function getPayroll(tenant, env) {
+  await ensurePayrollTable(env);
+  const row = await env.DB.prepare(
+    `SELECT data, updated_at FROM payroll_store WHERE tenant_id = ?`
+  ).bind(tenant.id).first();
+  if (!row) return json({ employees: [], updated_at: null });
+  let data = {};
+  try { data = JSON.parse(row.data || "{}"); } catch (e) { data = {}; }
+  return json({
+    employees: cleanPayrollEmployees(data.employees),
+    updated_at: row.updated_at || null,
+  });
+}
+
+async function savePayroll(request, tenant, env) {
+  await ensurePayrollTable(env);
+  const b = await request.json().catch(() => ({}));
+  const employees = cleanPayrollEmployees(b.employees);
+  if (!employees.length && !b.allowEmpty) return json({ ok: true, skipped: true });
+  const updated_at = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO payroll_store (tenant_id, data, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(tenant_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`
+  ).bind(tenant.id, JSON.stringify({ employees }), updated_at).run();
+  return json({ ok: true, updated_at });
 }
 
 // ── Orders ────────────────────────────────────────────────────────
