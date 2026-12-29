@@ -137,6 +137,13 @@ function requireOwner(auth) {
   return null;
 }
 
+function requirePayroll(auth) {
+  if (auth.role !== "owner" && auth.role !== "manager") {
+    return err("Payroll is limited to the account owner or a manager", 403);
+  }
+  return null;
+}
+
 const TRIAL_DAYS = 14;
 
 // Single source of truth for "does this tenant currently have access" —
@@ -684,8 +691,12 @@ async function handleRequest(request, env, ctx) {
   }
 
   // ── Payroll (days, rates, notes — one record per account) ─────
-  if (path === "/api/payroll" && method === "GET") return getPayroll(tenant, env);
-  if (path === "/api/payroll" && method === "PUT") return savePayroll(request, tenant, env);
+  if (path === "/api/payroll" && (method === "GET" || method === "PUT")) {
+    const denied = requirePayroll(auth);
+    if (denied) return denied;
+    if (method === "GET") return getPayroll(tenant, env);
+    return savePayroll(request, tenant, env);
+  }
 
   // ── Orders ────────────────────────────────────────────────────
   if (path === "/api/orders") {
