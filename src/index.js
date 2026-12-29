@@ -685,7 +685,7 @@ async function handleRequest(request, env, ctx) {
 
   // ── Orders ────────────────────────────────────────────────────
   if (path === "/api/orders") {
-    if (method === "GET") return getOrders(request, tenant, env);
+    if (method === "GET") return getOrders(request, tenant, env, ctx);
     if (method === "POST") return createOrders(request, tenant, env);
   }
   if (path === "/api/external-orders/test" && method === "POST") {
@@ -805,7 +805,9 @@ async function handleRequest(request, env, ctx) {
   if (path === "/api/orders/lookup" && method === "GET") {
     const url = new URL(request.url);
     const raw = url.searchParams.get("tracking") || "";
-    await backfillUpsCountrySuffix(env, tenant.id);
+    const repair = backfillUpsCountrySuffix(env, tenant.id).catch(() => 0);
+    if (ctx && ctx.waitUntil) ctx.waitUntil(repair);
+    else await repair;
     const codes = upsLookupCodes(raw);
     if (!codes.length) return err("tracking is required");
     const hits = await ordersByCodes(env, tenant.id, codes);
@@ -2063,10 +2065,15 @@ async function getOrderStatus(request, tenant, env) {
   return json({ orders: results || [] });
 }
 
-async function getOrders(request, tenant, env) {
+async function getOrders(request, tenant, env, ctx) {
   await ensureOrderDayIndex(env);
-  const trackingNormalized = await backfillUpsCountrySuffix(env, tenant.id);
-  await backfillFinishedProofs(env, tenant.id);
+  const repair = Promise.all([
+    backfillUpsCountrySuffix(env, tenant.id).catch(() => 0),
+    backfillFinishedProofs(env, tenant.id).catch(() => 0),
+  ]);
+  if (ctx && ctx.waitUntil) ctx.waitUntil(repair);
+  else await repair;
+  const trackingNormalized = 0;
   const url = new URL(request.url);
   const day = url.searchParams.get("day") || "";
   let orderSql = `SELECT * FROM orders WHERE tenant_id = ?`;
